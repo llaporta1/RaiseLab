@@ -16,7 +16,7 @@ import re
 import sys
 
 from prototype2_gpu_replay_backend import DATA_SHA256, SCHEMA_SHA256, CHECKPOINT_SHA256, TARGET_SHA256
-from prototype2_grouped_guidance import GROUPING_ID, GROUPING_SHA256, build_conditions
+from prototype2_grouped_guidance import GROUPING_ID, GROUPING_SHA256, build_conditions, mode_for_scope
 
 
 INPUT_HASHES = {"data_npz": DATA_SHA256, "schema": SCHEMA_SHA256}
@@ -36,6 +36,7 @@ GROUPED_QUERIES = (("OCC", (5,)), ("IND", (6,)), ("OCC x IND", (5, 6)),
                    ("AGE x OCC", (0, 5)), ("AGE x IND", (0, 6)), ("AGE x OCC x IND", (0, 5, 6)))
 GROUPED_METRICS = {f"{resolution}/{query}" for resolution in ("fine", "coarse")
                    for query, _ in GROUPED_QUERIES}
+CATEGORICAL_FEATURES = ("SEX", "RACE", "HISPAN", "EDUCD", "OCC", "IND")
 
 
 def require(condition, message):
@@ -135,7 +136,7 @@ def common_pairs_complete(report):
     return seen == expected
 
 
-def grouped_pairs_complete(report):
+def grouped_pairs_complete(report, grouping_scope="occ_ind"):
     """Verify the six direct comparisons, plus the twelve shared-zero contrasts."""
     records = report.get("samples", [])
     pairs = report.get("matched_comparisons", [])
@@ -146,12 +147,16 @@ def grouped_pairs_complete(report):
     identities = {(record.get("arm"), record.get("draw_id")): record for record in records}
     if len(lookup) != 15 or len(identities) != 15 or any(not isinstance(key, str) or not key for key in lookup):
         return False
+    conditions = build_conditions(grouping_scope)
+    if set(identities) != {(condition["id"], draw) for condition in conditions for draw in EXPECTED_SEEDS}:
+        return False
+    prefix = "cached_grouped_ind_all_" if grouping_scope == "ind_only" else "cached_grouped_occ_ind_all_"
     expected = set()
     for record in records:
         if record["arm"] != "zero":
             expected.add(("guided_minus_zero", identities["zero", record["draw_id"]]["record_id"], record["record_id"]))
-        if record["arm"].startswith("cached_grouped_occ_ind_all_"):
-            fine = record["arm"].replace("cached_grouped_occ_ind_all_", "cached_all_")
+        if record["arm"].startswith(prefix):
+            fine = record["arm"].replace(prefix, "cached_all_")
             expected.add(("grouped_minus_fine", identities[fine, record["draw_id"]]["record_id"], record["record_id"]))
     seen = set()
     for pair in pairs:
@@ -190,7 +195,29 @@ def grouped_pairs_complete(report):
     return seen == expected
 
 
-def check_workflow(out):
+def non_ind_offsets_match(conditions):
+    """Require recorded byte identities for all unchanged categorical offsets."""
+    if not isinstance(conditions, list) or len(conditions) != 5:
+        return False
+    expected = {condition["id"] for condition in build_conditions("ind_only")}
+    if any(not isinstance(condition, dict) for condition in conditions):
+        return False
+    by_id = {condition.get("id"): condition for condition in conditions}
+    if set(by_id) != expected:
+        return False
+    for condition in conditions:
+        hashes = condition.get("offsets_sha256_by_feature")
+        if (not isinstance(hashes, dict) or set(hashes) != set(CATEGORICAL_FEATURES)
+                or not all(valid_digest(value) for value in hashes.values())):
+            return False
+    return all(
+        by_id[f"cached_grouped_ind_all_s{suffix}"]["offsets_sha256_by_feature"][feature]
+        == by_id[f"cached_all_s{suffix}"]["offsets_sha256_by_feature"][feature]
+        for suffix in ("050", "100") for feature in CATEGORICAL_FEATURES if feature != "IND")
+
+
+def check_workflow(out, grouping_scope="occ_ind"):
+    expected_mode = mode_for_scope(grouping_scope)
     out = Path(out).resolve(strict=True)
     generation = out / "generation"
     complete = read_json(generation / "COMPLETED.json", out)
@@ -203,14 +230,14 @@ def check_workflow(out):
     diagnostics = read_json(out / "diagnostics/diagnostics.json", out)
     age = read_json(out / "age_permutation/age_permutation.json", out)
     grouped = read_json(out / "grouped_diagnostics/grouped_diagnostics.json", out)
-    expected_plan = build_conditions()
+    expected_plan = build_conditions(grouping_scope)
     expected_by_id = {item["id"]: item for item in expected_plan}
     samples = manifest.get("samples", [])
     require(isinstance(samples, list), "Manifest samples must be a list")
     condition_keys = tuple(expected_plan[0])
     checks = {
         "generation_complete": complete.get("status") == results.get("status") == "complete",
-        "mode_matches": all(report.get("mode") == "grouped" for report in (complete, plan, results)),
+        "mode_matches": all(report.get("mode") == expected_mode for report in (complete, plan, results)),
         "condition_count_matches": all(integer_equals(report.get("condition_count"), 5) for report in (complete, results))
             and len(results.get("conditions", [])) == 5,
         "prespecified_conditions_match": plan.get("fixed_before_sampling") is True
@@ -249,6 +276,13 @@ def check_workflow(out):
             and results.get("runtime", {}).get("model_state_sha256") == results.get("model_sha256")
             and results.get("runtime", {}).get("oracle_authorized") is False,
     }
+    if grouping_scope == "ind_only":
+        checks["ind_only_grouping_scope_matches"] = all(
+            report.get("grouping_scope") == "ind_only" and report.get("grouped_features") == ["IND"]
+            for report in (complete, plan, results, grouped, manifest.get("scope", {}),
+                           results.get("scope", {}), grouped.get("scope", {}))) \
+            and grouped.get("mode") == expected_mode
+        checks["non_ind_offsets_exactly_match_detailed"] = non_ind_offsets_match(results.get("conditions"))
     draws = replay.get("draws", [])
     checks["all_three_B_C_and_zero_guidance_replays_pass"] = (
         len(draws) == 3 and {draw.get("draw_id") for draw in draws} == set(EXPECTED_SEEDS)
@@ -283,6 +317,10 @@ def check_workflow(out):
         require(entry.get("target_id") == target and integer_equals(entry.get("generation_seed"), EXPECTED_SEEDS[draw])
                 and all(entry.get(key) == condition[key] for key in
                     ("target_kind", "strength", "active_features", "guidance_resolution")), "Sample settings differ from prespecified condition")
+        if grouping_scope == "ind_only":
+            require(entry.get("grouping_scope") == "ind_only"
+                    and entry.get("grouped_features") == (["IND"] if condition["guidance_resolution"] == "grouped_ind" else []),
+                    "Sample grouping scope differs from IND-only treatment")
         require(entry.get("reused_successful_replay") is (condition["id"] in ("zero", "cached_all_s100")), "Replay sample reuse differs")
         require(valid_digest(entry.get("sha256")) and entry["sha256"] == sha256(source), "Sample byte hash differs from manifest")
         require(valid_digest(entry.get("array_sha256")), "Sample array hash is missing")
@@ -322,7 +360,7 @@ def check_workflow(out):
         and integer_equals(age.get("permutation_repeats"), 20) and integer_equals(age.get("sample_count"), 15)
     checks["twenty_column_shuffles_per_sample"] = all(integer_equals(entry.get("metrics", {}).get("shuffle", {}).get("repeats"), 20) for entry in diagnostics.get("samples", []))
     checks["every_guided_draw_has_exact_zero_comparison"] = common_pairs_complete(diagnostics)
-    checks["grouped_six_direct_and_twelve_zero_comparisons"] = grouped_pairs_complete(grouped)
+    checks["grouped_six_direct_and_twelve_zero_comparisons"] = grouped_pairs_complete(grouped, grouping_scope)
     definition = grouped.get("metric_definition", {})
     checks["grouped_query_definitions_match"] = definition.get("range") == [0, 2] \
         and definition.get("lower_is_better") is True and definition.get("resolutions") == ["fine", "coarse"] \
@@ -336,6 +374,11 @@ def check_workflow(out):
         entry.get("path") in expected and all(entry.get(key) == expected[entry["path"]].get(key) for key in
             ("condition_id", "generation_seed", "guidance_resolution", "strength", "array_sha256"))
         for entry in grouped.get("samples", []))
+    if grouping_scope == "ind_only":
+        checks["grouped_sample_grouping_scope_matches"] = all(
+            entry.get("path") in expected and all(entry.get(key) == expected[entry["path"]].get(key)
+                for key in ("grouping_scope", "grouped_features"))
+            for entry in grouped.get("samples", []))
     checks["grouped_analysis_validation_passed"] = integer_equals(grouped.get("condition_count"), 5) \
         and integer_equals(grouped.get("sample_count"), 15) and grouped.get("age_guidance_performed") is False \
         and integer_equals(grouped.get("new_training_fits"), 0) and all(grouped.get("checks", {}).get(key) is True for key in (
@@ -343,21 +386,26 @@ def check_workflow(out):
             "coarsening_preserves_row_counts", "coarse_l1_not_above_fine", "inputs_unchanged"))
     failed = [name for name, passed in checks.items() if passed is not True]
     require(not failed, "Grouped workflow completion checks failed: " + ", ".join(failed))
-    return {
-        "status": "complete", "mode": "grouped", "include_train_oracle": False,
+    summary = {
+        "status": "complete", "mode": expected_mode, "include_train_oracle": False,
         "condition_count": 5, "sample_count": 15, "training_performed": False,
         "new_training_fits": 0, "new_marginal_releases": 0, "age_guidance": False,
         "grouping": GROUPING, "checks": checks, "generated_manifest_sha256": manifest_digest,
         "scope": "Frozen-B guidance using one retained private fit and cached target. Grouped hints are sums of the retained fine hints. Exact-reference analyses are nonprivate local research; no end-to-end DP release is claimed.",
     }
+    if grouping_scope == "ind_only":
+        summary.update(grouping_scope="ind_only", grouped_features=["IND"])
+        summary["scope"] += " Only IND guidance is grouped; all five other categorical offsets match the detailed controls exactly at each strength. AGE guidance is absent."
+    return summary
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="Completed workflow directory")
+    parser.add_argument("--grouping-scope", choices=("occ_ind", "ind_only"), default="occ_ind")
     args = parser.parse_args(argv)
     try:
-        summary = check_workflow(args.out)
+        summary = check_workflow(args.out, args.grouping_scope)
         with (args.out / "completion_summary.json").open("x", encoding="utf-8") as handle:
             json.dump(summary, handle, indent=2, allow_nan=False)
             handle.write("\n")

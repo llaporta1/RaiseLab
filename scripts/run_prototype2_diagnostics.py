@@ -54,6 +54,8 @@ FROZEN_COMPARISON_SCOPES = {
 FROZEN_COMPARISON_SCOPES.update({
     "cached_grouped_occ_ind_all_s050": "cached_target_guidance",
     "cached_grouped_occ_ind_all_s100": "cached_target_guidance",
+    "cached_grouped_ind_all_s050": "cached_target_guidance",
+    "cached_grouped_ind_all_s100": "cached_target_guidance",
 })
 LEGACY_CELL_COLUMNS = ["C_record_id", "C_count", "C_minus_baseline_probability",
                        "C_absolute_joint_error", "C_minus_baseline_absolute_joint_error",

@@ -37,6 +37,13 @@ CONDITIONS = (
     ("cached_grouped_occ_ind_all_s050", 0.5, "grouped_occ_ind"),
     ("cached_grouped_occ_ind_all_s100", 1.0, "grouped_occ_ind"),
 )
+IND_ONLY_CONDITIONS = (
+    ("zero", 0.0, "none"),
+    ("cached_all_s050", 0.5, "fine"),
+    ("cached_all_s100", 1.0, "fine"),
+    ("cached_grouped_ind_all_s050", 0.5, "grouped_ind"),
+    ("cached_grouped_ind_all_s100", 1.0, "grouped_ind"),
+)
 QUERY_COLUMNS = (
     ("OCC", (5,)),
     ("IND", (6,)),
@@ -52,6 +59,11 @@ METRIC_NAMES = tuple(f"{resolution}/{query}" for resolution in ("fine", "coarse"
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def conditions_for_scope(grouping_scope="occ_ind"):
+    require(grouping_scope in ("occ_ind", "ind_only"), "Unknown grouping scope")
+    return CONDITIONS if grouping_scope == "occ_ind" else IND_ONLY_CONDITIONS
 
 
 def coarsen_codes(codes, domains, mapping):
@@ -104,7 +116,7 @@ def compare_resolutions(sample_codes, reference_codes, domains, mapping):
     return metrics, coarse_counts(broad, broad_domains)
 
 
-def load_records(path, categories):
+def load_records(path, categories, grouping_scope="occ_ind"):
     """Require the full fixed grid and authenticate saved file/array identities."""
     path = Path(path).resolve(strict=True)
     payload = json.loads(path.read_text(encoding="utf-8"))
@@ -112,8 +124,12 @@ def load_records(path, categories):
             "Grouped study requires an object containing the generated samples list")
     entries = payload["samples"]
     require(len(entries) == 15, "Grouped study requires exactly five conditions and three draws")
+    if grouping_scope == "ind_only":
+        require(payload.get("scope", {}).get("grouping_scope") == "ind_only"
+                and payload["scope"].get("grouped_features") == ["IND"],
+                "Manifest must explicitly declare IND-only grouping")
     records = diagnostics.load_manifest(path, categories)
-    expected = {name: (strength, resolution) for name, strength, resolution in CONDITIONS}
+    expected = {name: (strength, resolution) for name, strength, resolution in conditions_for_scope(grouping_scope)}
     seen, source_files = set(), set()
     for entry, record in zip(entries, records):
         arm = entry["arm"]
@@ -133,6 +149,11 @@ def load_records(path, categories):
         require(type(entry.get("strength")) in (int, float) and entry["strength"] == strength
                 and entry.get("guidance_resolution") == resolution
                 and entry.get("active_features") == active, "Guidance setting metadata differs from the fixed grid")
+        if grouping_scope == "ind_only":
+            actual_grouped = ["IND"] if resolution == "grouped_ind" else []
+            require(entry.get("grouping_scope") == "ind_only"
+                    and entry.get("grouped_features") == actual_grouped,
+                    "Sample must explicitly preserve the IND-only treatment")
         require(type(entry.get("n_rows")) is int and entry["n_rows"] == sweep.SAMPLE_ROWS
                 and record["rows"] == sweep.SAMPLE_ROWS
                 and record["values"].dtype == np.dtype("float32"),
@@ -155,25 +176,29 @@ def load_records(path, categories):
                        "active_features": active,
                        "manifest_declared_sample_hash_verified": True,
                        "manifest_declared_array_hash_verified": True})
+        if grouping_scope == "ind_only":
+            record.update(grouping_scope="ind_only", grouped_features=actual_grouped)
     require(seen == {(arm, draw) for arm in expected for draw in (1, 2, 3)},
             "Missing grouped condition/draw")
     return records
 
 
-def matched_comparisons(samples):
+def matched_comparisons(samples, grouping_scope="occ_ind"):
     """Pair all guided outputs with zero and grouped outputs with their fine controls."""
     lookup = {}
     for sample in samples:
         key = (sample["arm"], sample["draw_id"])
         require(key not in lookup, "Ambiguous grouped comparison")
         lookup[key] = sample
-    expected_keys = {(arm, draw) for arm, _, _ in CONDITIONS for draw in (1, 2, 3)}
+    conditions = conditions_for_scope(grouping_scope)
+    expected_keys = {(arm, draw) for arm, _, _ in conditions for draw in (1, 2, 3)}
     require(set(lookup) == expected_keys, "Grouped comparison grid is incomplete")
     comparisons = []
     for draw in (1, 2, 3):
-        requests = [("guided_minus_zero", "zero", arm) for arm, _, _ in CONDITIONS if arm != "zero"]
+        requests = [("guided_minus_zero", "zero", arm) for arm, _, _ in conditions if arm != "zero"]
+        prefix = "cached_grouped_ind_all" if grouping_scope == "ind_only" else "cached_grouped_occ_ind_all"
         requests += [("grouped_minus_fine", f"cached_all_s{suffix}",
-                      f"cached_grouped_occ_ind_all_s{suffix}") for suffix in ("050", "100")]
+                      f"{prefix}_s{suffix}") for suffix in ("050", "100")]
         for comparison_type, baseline_arm, candidate_arm in requests:
             baseline, candidate = lookup[baseline_arm, draw], lookup[candidate_arm, draw]
             for field in ("fit_id", "draw_id", "generation_seed", "rows", "reference_rows"):
@@ -269,6 +294,8 @@ def write_csvs(out, report):
 
 
 def run_into(args):
+    grouping_scope = getattr(args, "grouping_scope", "occ_ind")
+    conditions = conditions_for_scope(grouping_scope)
     # No public-fixture option or alternate production path bypasses this gate.
     gate = input_gate.check_inputs(args.data_npz, args.schema)
     mapping, mapping_audit = grouping.load_grouping(args.grouping, args.schema)
@@ -281,13 +308,14 @@ def run_into(args):
     require(categories.tolist() == list(sweep.CATEGORIES), "Grouped evaluation uses the original fine vocabulary")
     require(not args.real_real_repeats or len(train) >= 2 * args.sample_rows,
             "Real-real controls require two disjoint samples; no replacement fallback")
-    records = load_records(args.samples_manifest, categories)
+    records = load_records(args.samples_manifest, categories, grouping_scope)
     fine_domains = np.r_[len(evaluation.AGE_EDGES) + 1, categories]
     train_codes, _ = evaluation.evaluation_codes(train, categories, real_records=True)
     holdout_codes, _ = evaluation.evaluation_codes(holdout, categories, real_records=True)
     broad_holdout, broad_domains = coarsen_codes(holdout_codes, fine_domains, mapping)
     report = {
-        "format_version": 1, "status": "complete", "mode": "grouped_diagnostics",
+        "format_version": 1, "status": "complete",
+        "mode": "grouped_ind_only" if grouping_scope == "ind_only" else "grouped_diagnostics",
         "nonprivate_research": True, "training_performed": False, "new_training_fits": 0,
         "new_marginal_releases": 0, "age_guidance_performed": False,
         "frozen_model_intervention_performed": False,
@@ -325,19 +353,24 @@ def run_into(args):
             "The source archive contains aggregate counts and exact real-reference metrics; it is not an end-to-end private release.",
         ],
     }
+    if grouping_scope == "ind_only":
+        report.update(grouping_scope="ind_only", grouped_features=["IND"])
+        report["scope"].update(grouping_scope="ind_only", grouped_features=["IND"])
+        report["interpretation"].insert(0,
+            "Only IND guidance is grouped. OCC and the other four categorical guidance vectors remain exactly detailed at the same strength. Both OCC and IND are evaluated at fine and coarse resolutions.")
     for record in records:
         codes, _ = evaluation.evaluation_codes(record["values"], categories)
         metrics, counts = compare_resolutions(codes, holdout_codes, fine_domains, mapping)
         report["samples"].append({**{key: value for key, value in record.items() if key != "values"},
                                   "reference_rows": len(holdout), "metrics": metrics, "coarse_counts": counts})
-    report["matched_comparisons"] = matched_comparisons(report["samples"])
+    report["matched_comparisons"] = matched_comparisons(report["samples"], grouping_scope)
     report["comparison_counts"] = {name: sum(c["comparison_type"] == name for c in report["matched_comparisons"])
                                   for name in ("guided_minus_zero", "grouped_minus_fine")}
     report["aggregate"] = {
         arm: {"generation_draws": 3, "independent_training_fits": 1,
               "metrics": {metric: summary([sample["metrics"][metric] for sample in report["samples"]
                                            if sample["arm"] == arm]) for metric in METRIC_NAMES}}
-        for arm, _, _ in CONDITIONS}
+        for arm, _, _ in conditions}
     report["grouped_minus_fine_aggregate"] = [
         {"strength": strength, "matched_draws": 3,
          "metrics": {metric: summary([comparison["metrics"][metric]["candidate_minus_baseline"]
@@ -366,8 +399,12 @@ def run_into(args):
         json.dump(report, handle, indent=2, allow_nan=False)
         handle.write("\n")
     with (args.out / "README.txt").open("x", encoding="utf-8") as handle:
+        title = "IND-ONLY GROUPED GUIDANCE" if grouping_scope == "ind_only" else "GROUPED OCC/IND GUIDANCE"
+        handle.write(f"{title} DIAGNOSTICS — NONPRIVATE LOCAL RESEARCH\n\n")
+        if grouping_scope == "ind_only":
+            handle.write("Only IND guidance is grouped; OCC, SEX, RACE, HISPAN, and EDUCD retain their same-strength detailed guidance.\n"
+                         "Evaluation still reports both fine and coarse OCC/IND queries using the full public OCC8/IND16 map.\n")
         handle.write(
-            "GROUPED OCC/IND GUIDANCE DIAGNOSTICS — NONPRIVATE LOCAL RESEARCH\n\n"
             "Five conditions, three matched generation draws each, one frozen B fit and one existing cached target.\n"
             "No training, new private target release, model generation, or AGE guidance occurs in this analysis.\n"
             "Each saved array uses the same complete X_test reference. Fine and grouped queries retain every row.\n"
@@ -404,6 +441,8 @@ def parse_args(argv=None):
     parser.add_argument("--data-npz", type=Path, required=True)
     parser.add_argument("--schema", type=Path, required=True)
     parser.add_argument("--grouping", type=Path, required=True)
+    parser.add_argument("--grouping-scope", choices=("occ_ind", "ind_only"), default="occ_ind",
+                        help="Which guidance vectors were grouped; evaluation uses both OCC/IND resolutions")
     parser.add_argument("--samples-manifest", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True, help="New output directory; existing output is rejected")
     parser.add_argument("--sample-rows", type=int, default=512)

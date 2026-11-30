@@ -18,6 +18,7 @@ EXPECTED_COUNTS = {"OCC": (531, 8), "IND": (266, 16)}
 MILITARY = {"OCC": {9800, 9810, 9825, 9830},
             "IND": {9670, 9680, 9690, 9770, 9780, 9790, 9870}}
 MAX_JSON_BYTES = 2 * 1024 * 1024
+GROUPING_SCOPES = {"occ_ind": ("OCC", "IND"), "ind_only": ("IND",)}
 
 def require(condition, message):
     if not condition:
@@ -147,12 +148,27 @@ def grouping_summary():
                         for name, counts in EXPECTED_COUNTS.items()}}
 
 
-def build_conditions():
+def grouped_features(grouping_scope="occ_ind"):
+    require(isinstance(grouping_scope, str) and grouping_scope in GROUPING_SCOPES,
+            "Unknown grouping scope")
+    return list(GROUPING_SCOPES[grouping_scope])
+
+
+def mode_for_scope(grouping_scope="occ_ind"):
+    grouped_features(grouping_scope)
+    return "grouped_ind_only" if grouping_scope == "ind_only" else "grouped"
+
+
+def build_conditions(grouping_scope="occ_ind"):
     """The five prespecified conditions; zero and fine s100 retain replay draws."""
+    grouped_features(grouping_scope)
+    grouped_resolution, grouped_prefix = (
+        ("grouped_ind", "cached_grouped_ind_all") if grouping_scope == "ind_only"
+        else ("grouped_occ_ind", "cached_grouped_occ_ind_all"))
     result = [{"id": "zero", "target_kind": None, "strength": 0.0,
                "mask": "none", "active_features": [], "guidance_resolution": "none"}]
     for resolution, prefix in (("fine", "cached_all"),
-                               ("grouped_occ_ind", "cached_grouped_occ_ind_all")):
+                               (grouped_resolution, grouped_prefix)):
         for strength, suffix in ((0.5, "050"), (1.0, "100")):
             result.append({"id": f"{prefix}_s{suffix}", "target_kind": "cached",
                            "strength": strength, "mask": "all",
@@ -180,36 +196,43 @@ def aggregate_probabilities(vector, column_mapping):
     return result
 
 
-def make_condition_offsets(condition, targets, reference, make_offsets_fn, mapping):
+def make_condition_offsets(condition, targets, reference, make_offsets_fn, mapping,
+                           grouping_scope="occ_ind"):
     """Aggregate probabilities before logging; lift one group offset to its codes.
 
-    AGE receives no offset. SEX/RACE/HISPAN/EDUCD retain exactly the same offset
-    vectors as the fine control at the same strength. The original 531/266
+    AGE receives no offset. Every categorical feature outside the selected
+    scope retains exactly the fine control's same-strength offset. In the
+    IND-only study this includes all 531 detailed OCC offsets. The original
     output vocabularies remain unchanged.
     """
     import numpy as np
     from run_prototype2_guidance_sweep import make_condition_offsets as fine_offsets
-    expected = {item["id"]: item for item in build_conditions()}
+    selected = grouped_features(grouping_scope)
+    expected = {item["id"]: item for item in build_conditions(grouping_scope)}
     require(condition.get("id") in expected, "Unplanned grouped-experiment condition")
     require(all(condition.get(key) == value for key, value in expected[condition["id"]].items()),
             "Grouped-experiment condition differs from the fixed plan")
     fine = fine_offsets(condition, targets, reference, make_offsets_fn)
-    if condition["guidance_resolution"] != "grouped_occ_ind":
+    if condition["guidance_resolution"] in ("none", "fine"):
         return fine
+    selected_indices = [(index, name) for index, name in enumerate(EXPECTED_FEATURES[1:])
+                        if name in selected]
     coarse_targets = [np.asarray(value, dtype=np.float64).copy() for value in targets]
     coarse_reference = [np.asarray(value, dtype=np.float64).copy() for value in reference]
-    for index, name in ((4, "OCC"), (5, "IND")):
+    for index, name in selected_indices:
         coarse_targets[index] = aggregate_probabilities(targets[index], mapping["columns"][name])
         coarse_reference[index] = aggregate_probabilities(reference[index], mapping["columns"][name])
     raw = make_offsets_fn(coarse_targets, coarse_reference, strength=condition["strength"],
                           max_log_ratio=2.0, prob_floor=1e-8)
     require(len(raw) == 6, "Historical offset constructor did not return six vectors")
-    for index in range(4):
+    for index, name in enumerate(EXPECTED_FEATURES[1:]):
+        if name in selected:
+            continue
         value = np.asarray(raw[index], dtype=np.float64)
         require(value.shape == fine[index].shape and value.tobytes() == fine[index].tobytes(),
-                "Grouping unexpectedly changed a non-OCC/IND offset")
+                f"Grouping unexpectedly changed the detailed {name} offset")
     result = [value.copy() for value in fine]
-    for index, name in ((4, "OCC"), (5, "IND")):
+    for index, name in selected_indices:
         column = mapping["columns"][name]
         value = np.asarray(raw[index], dtype=np.float64)
         require(value.shape == (column["group_count"],) and np.isfinite(value).all(),

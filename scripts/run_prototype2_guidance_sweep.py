@@ -192,12 +192,14 @@ def run_sampling(backend, historical_samples, cached_targets, out, *, mode="swee
     """
     import numpy as np
     out = Path(out)
-    _require(mode in ("replay", "sweep", "grouped"), "Unknown mode")
+    _require(mode in ("replay", "sweep", "grouped", "grouped_ind_only"), "Unknown mode")
     _require(mode == "sweep" or oracle_targets is None, "Oracle requires sweep mode")
-    _require((grouping is not None) == (mode == "grouped"),
+    is_grouped_study = mode in ("grouped", "grouped_ind_only")
+    grouping_scope = "ind_only" if mode == "grouped_ind_only" else "occ_ind"
+    _require((grouping is not None) == is_grouped_study,
              "A grouping map is required only for grouped mode")
     grouping_before = None
-    if mode == "grouped":
+    if is_grouped_study:
         import prototype2_grouped_guidance as grouped
         # The entry point pins the file bytes and validates the real schema.
         # Recheck internal completeness here, including the public domain order.
@@ -213,7 +215,7 @@ def run_sampling(backend, historical_samples, cached_targets, out, *, mode="swee
     historical_samples = {key: validate_sample(value, SAMPLE_ROWS, str(key))
                           for key, value in historical_samples.items()}
     frozen_model = backend.fingerprint()
-    conditions = (grouped.build_conditions() if mode == "grouped"
+    conditions = (grouped.build_conditions(grouping_scope) if is_grouped_study
                   else build_conditions(oracle_targets is not None))
     if mode == "replay":
         conditions = [item for item in conditions if item["id"] in ("zero", "cached_all_s100")]
@@ -290,10 +292,19 @@ def run_sampling(backend, historical_samples, cached_targets, out, *, mode="swee
         cid = condition["id"]
         target = oracle_targets if condition["target_kind"] == "train_oracle" else cached_targets
         offsets = (grouped.make_condition_offsets(condition, target, reference,
-                                                 backend.make_offsets, grouping)
-                   if mode == "grouped" else
+                                                 backend.make_offsets, grouping,
+                                                 grouping_scope=grouping_scope)
+                   if is_grouped_study else
                    make_condition_offsets(condition, target, reference, backend.make_offsets))
         condition["offsets_sha256"] = vector_hash(offsets)
+        if mode == "grouped_ind_only":
+            condition["offsets_sha256_by_feature"] = {
+                name: array_hash(value) for name, value in zip(FEATURES[1:], offsets)}
+            if condition["guidance_resolution"] == "grouped_ind":
+                fine_offsets = make_condition_offsets(condition, target, reference, backend.make_offsets)
+                _require(all(value.tobytes() == control.tobytes()
+                             for value, control in zip(offsets[:5], fine_offsets[:5])),
+                         "IND-only grouping changed a non-IND categorical offset")
         for draw, seed in enumerate(GENERATION_SEEDS, 1):
             start = time.monotonic()
             reused = (cid, draw) in retained
@@ -319,15 +330,19 @@ def run_sampling(backend, historical_samples, cached_targets, out, *, mode="swee
                       "cached_target_l1": _target_distances(value, cached_targets)}
             if oracle_targets is not None:
                 record["train_oracle_l1"] = _target_distances(value, oracle_targets)
-            if mode == "grouped":
+            if is_grouped_study:
                 record["guidance_resolution"] = condition["guidance_resolution"]
                 record["coarse_cached_target_l1"] = grouped.coarse_target_distances(
                     value, cached_targets, grouping)
+            if mode == "grouped_ind_only":
+                record["grouping_scope"] = grouping_scope
+                record["grouped_features"] = (["IND"]
+                    if condition["guidance_resolution"] == "grouped_ind" else [])
             records.append(record)
             print(f"Retained {cid} draw {draw}/3", flush=True)
     _require(not retained, "Unexpected unused replay sample")
     _require(backend.fingerprint() == frozen_model, "Frozen model changed during the sweep")
-    if mode == "grouped":
+    if is_grouped_study:
         _require(json.dumps(grouping, sort_keys=True, allow_nan=False) == grouping_before,
                  "The public grouping map changed during generation")
     for record in records:
@@ -339,18 +354,24 @@ def run_sampling(backend, historical_samples, cached_targets, out, *, mode="swee
              "fit_id_meaning": "All conditions reuse the same frozen B checkpoint; no independent training replication",
              "privacy": "NONPRIVATE local research; exact TRAIN oracle, if enabled, is not a DP condition",
              "interpretation": "Fixed-target sweep tests guidance response. Matched TRAIN-oracle contrasts test the conditional realized target perturbation including postprocessing, not raw noise or target-release variability."}
-    if mode == "grouped":
+    if is_grouped_study:
         scope.update({"grouping": grouped.grouping_summary(), "age_guidance": False,
             "oracle_target_constructed": False,
             "privacy": "NONPRIVATE local research; the same cached private target is aggregated, with no new measurement or private release",
             "interpretation": "Matched fine versus grouped OCC/IND guidance at strengths 0.5 and 1; all other categorical offsets are unchanged within strength. This tests reuse of one realized cached target, not the accuracy of a fresh coarse private measurement."})
+    if mode == "grouped_ind_only":
+        scope.update({"grouping_scope": grouping_scope, "grouped_features": ["IND"],
+            "interpretation": "Matched detailed versus IND-only grouped guidance at strengths 0.5 and 1. OCC and the other four categorical offsets are exactly the same as the detailed control within strength. This tests reuse of one cached target, not a new coarse private measurement."})
     _json(out / "sample_manifest.json", {"format_version": 1, "samples": records, "scope": scope})
-    return {"status": "complete", "mode": mode, "conditions": conditions, "samples": records,
+    result = {"status": "complete", "mode": mode, "conditions": conditions, "samples": records,
             "condition_count": len(conditions), "sample_count": len(records),
             "replay": replay, "reference_sha256": reference_digest,
             "model_sha256": frozen_model, "model_unchanged": True,
             "training_performed": False, "new_training_fits": 0, "new_marginal_releases": 0,
             "scope": scope, "generation_seeds": list(GENERATION_SEEDS)}
+    if mode == "grouped_ind_only":
+        result.update({"grouping_scope": grouping_scope, "grouped_features": ["IND"]})
+    return result
 
 
 def _summary(report):

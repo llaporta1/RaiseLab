@@ -183,7 +183,7 @@ def _target_distances(sample, target):
 
 
 def run_sampling(backend, historical_samples, cached_targets, out, *, mode="sweep",
-                 oracle_targets=None):
+                 oracle_targets=None, grouping=None):
     """Gate all historical draws before saving any condition or running the grid.
 
     The backend owns exact historical CUDA generation. This orchestration can
@@ -192,8 +192,19 @@ def run_sampling(backend, historical_samples, cached_targets, out, *, mode="swee
     """
     import numpy as np
     out = Path(out)
-    _require(mode in ("replay", "sweep"), "Unknown mode")
+    _require(mode in ("replay", "sweep", "grouped"), "Unknown mode")
     _require(mode == "sweep" or oracle_targets is None, "Oracle requires sweep mode")
+    _require((grouping is not None) == (mode == "grouped"),
+             "A grouping map is required only for grouped mode")
+    grouping_before = None
+    if mode == "grouped":
+        import prototype2_grouped_guidance as grouped
+        # The entry point pins the file bytes and validates the real schema.
+        # Recheck internal completeness here, including the public domain order.
+        grouped.validate_mapping(grouping, {"features": list(FEATURES),
+            "category_domains": {name: grouping["columns"][name]["ordered_domain"]
+                                 for name in ("OCC", "IND")}})
+        grouping_before = json.dumps(grouping, sort_keys=True, allow_nan=False)
     cached_targets = _probabilities(cached_targets, "cached target")
     if oracle_targets is not None:
         oracle_targets = _probabilities(oracle_targets, "TRAIN oracle")
@@ -202,7 +213,8 @@ def run_sampling(backend, historical_samples, cached_targets, out, *, mode="swee
     historical_samples = {key: validate_sample(value, SAMPLE_ROWS, str(key))
                           for key, value in historical_samples.items()}
     frozen_model = backend.fingerprint()
-    conditions = build_conditions(oracle_targets is not None)
+    conditions = (grouped.build_conditions() if mode == "grouped"
+                  else build_conditions(oracle_targets is not None))
     if mode == "replay":
         conditions = [item for item in conditions if item["id"] in ("zero", "cached_all_s100")]
     by_id = {item["id"]: item for item in conditions}
@@ -277,7 +289,10 @@ def run_sampling(backend, historical_samples, cached_targets, out, *, mode="swee
     for condition in conditions:
         cid = condition["id"]
         target = oracle_targets if condition["target_kind"] == "train_oracle" else cached_targets
-        offsets = make_condition_offsets(condition, target, reference, backend.make_offsets)
+        offsets = (grouped.make_condition_offsets(condition, target, reference,
+                                                 backend.make_offsets, grouping)
+                   if mode == "grouped" else
+                   make_condition_offsets(condition, target, reference, backend.make_offsets))
         condition["offsets_sha256"] = vector_hash(offsets)
         for draw, seed in enumerate(GENERATION_SEEDS, 1):
             start = time.monotonic()
@@ -304,10 +319,17 @@ def run_sampling(backend, historical_samples, cached_targets, out, *, mode="swee
                       "cached_target_l1": _target_distances(value, cached_targets)}
             if oracle_targets is not None:
                 record["train_oracle_l1"] = _target_distances(value, oracle_targets)
+            if mode == "grouped":
+                record["guidance_resolution"] = condition["guidance_resolution"]
+                record["coarse_cached_target_l1"] = grouped.coarse_target_distances(
+                    value, cached_targets, grouping)
             records.append(record)
             print(f"Retained {cid} draw {draw}/3", flush=True)
     _require(not retained, "Unexpected unused replay sample")
     _require(backend.fingerprint() == frozen_model, "Frozen model changed during the sweep")
+    if mode == "grouped":
+        _require(json.dumps(grouping, sort_keys=True, allow_nan=False) == grouping_before,
+                 "The public grouping map changed during generation")
     for record in records:
         _require(file_hash(record["path"]) == record["sha256"], "Saved sample changed during the sweep")
     scope = {"independent_training_replicates": 1, "new_training_fits": 0,
@@ -317,6 +339,11 @@ def run_sampling(backend, historical_samples, cached_targets, out, *, mode="swee
              "fit_id_meaning": "All conditions reuse the same frozen B checkpoint; no independent training replication",
              "privacy": "NONPRIVATE local research; exact TRAIN oracle, if enabled, is not a DP condition",
              "interpretation": "Fixed-target sweep tests guidance response. Matched TRAIN-oracle contrasts test the conditional realized target perturbation including postprocessing, not raw noise or target-release variability."}
+    if mode == "grouped":
+        scope.update({"grouping": grouped.grouping_summary(), "age_guidance": False,
+            "oracle_target_constructed": False,
+            "privacy": "NONPRIVATE local research; the same cached private target is aggregated, with no new measurement or private release",
+            "interpretation": "Matched fine versus grouped OCC/IND guidance at strengths 0.5 and 1; all other categorical offsets are unchanged within strength. This tests reuse of one realized cached target, not the accuracy of a fresh coarse private measurement."})
     _json(out / "sample_manifest.json", {"format_version": 1, "samples": records, "scope": scope})
     return {"status": "complete", "mode": mode, "conditions": conditions, "samples": records,
             "condition_count": len(conditions), "sample_count": len(records),

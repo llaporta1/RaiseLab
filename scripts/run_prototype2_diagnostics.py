@@ -54,6 +54,8 @@ FROZEN_COMPARISON_SCOPES = {
 FROZEN_COMPARISON_SCOPES.update({
     "cached_grouped_occ_ind_all_s050": "cached_target_guidance",
     "cached_grouped_occ_ind_all_s100": "cached_target_guidance",
+    "age_only_s100": "cached_age_target_guidance",
+    "cached_all_s100_age_s100": "cached_categorical_and_age_target_guidance",
 })
 LEGACY_CELL_COLUMNS = ["C_record_id", "C_count", "C_minus_baseline_probability",
                        "C_absolute_joint_error", "C_minus_baseline_absolute_joint_error",
@@ -353,7 +355,7 @@ def comparison_contract(arm):
         return "legacy_guidance", ("B", "E")
     if arm in FROZEN_COMPARISON_SCOPES:
         return FROZEN_COMPARISON_SCOPES[arm], ("zero",)
-    if arm.startswith(("cached_", "train_oracle_")):
+    if arm.startswith(("cached_", "train_oracle_", "age_only_")):
         raise ValueError(f"Unsupported frozen guidance condition: {arm}")
     return None, ()
 

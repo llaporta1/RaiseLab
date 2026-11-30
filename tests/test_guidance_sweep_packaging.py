@@ -66,8 +66,13 @@ def generated_reports(out, mode="sweep", include_oracle=False):
         backend, historical, targets, generation, mode=mode,
         oracle_targets=[values[::-1].copy() for values in targets] if include_oracle else None,
     )
-    for name in ("preflight.json", "plan.json"):
-        write_json(generation / name, {"generated_packaging_fixture": True})
+    write_json(generation / "preflight.json", {"generated_packaging_fixture": True})
+    write_json(generation / "plan.json", {
+        "generated_packaging_fixture": True, "fixed_before_sampling": True,
+        "conditions": [{key: value for key, value in condition.items() if key != "offsets_sha256"}
+                       for condition in report["conditions"]],
+        "generation_seeds": list(SEEDS),
+    })
     write_json(generation / "results.json", report)
     (generation / "summary.txt").write_text(sweep._summary(report))
     complete = {
@@ -80,8 +85,9 @@ def generated_reports(out, mode="sweep", include_oracle=False):
     write_json(generation / "COMPLETED.json", complete)
     manifest = generation / "sample_manifest.json"
     digest = sweep.file_hash(manifest)
-    samples = [{**entry, "rows": 512, "metrics": {"shuffle": {"repeats": 20}}}
-               for entry in report["samples"]]
+    samples = [{**entry, "record_id": f"sample_{index:04d}", "rows": 512,
+                "metrics": {"shuffle": {"repeats": 20}}}
+               for index, entry in enumerate(report["samples"])]
     common = {
         "generated_packaging_fixture": True, "status": "complete",
         "training_performed": False, "new_marginal_releases": 0, "samples": samples,
@@ -93,6 +99,21 @@ def generated_reports(out, mode="sweep", include_oracle=False):
     }
     diagnostics = json.loads(json.dumps(common))
     diagnostics["provenance"]["files"]["samples_manifest"] = {"sha256": digest}
+    zero = {entry["draw_id"]: entry for entry in samples if entry["arm"] == "zero"}
+    comparisons_per_control = report["condition_count"] - 1
+    diagnostics["unmatched_comparisons"] = []
+    diagnostics["matched_comparisons"] = [{
+        "baseline_record_id": zero[entry["draw_id"]]["record_id"],
+        "candidate_record_id": entry["record_id"], "baseline_arm": "zero",
+        "candidate_arm": entry["arm"], "candidate_target_id": entry["target_id"],
+        "baseline_declared_target_id": None,
+        "candidate_identifiers": {key: entry[key] for key in ("fit_id", "target_id", "draw_id")},
+        "comparison_scope": ("train_oracle_NONPRIVATE" if entry["target_id"] == "train_oracle_NONPRIVATE"
+                             else "cached_target_guidance"),
+        "control_comparison_count": comparisons_per_control,
+        "shared_control": comparisons_per_control > 1,
+        "queries": [{"query": query} for query in ("RACE x HISPAN", "OCC x IND")],
+    } for entry in samples if entry["arm"] != "zero"]
     age = json.loads(json.dumps(common))
     age.update(sample_count=len(samples), permutation_type="AGE_only", permutation_repeats=20)
     age["provenance"]["sample_manifests"] = [{"path": str(manifest), "sha256": digest}]
@@ -127,7 +148,7 @@ def execute_actual_package_block(out, mode="sweep", include_oracle=False):
 
 
 @pytest.mark.parametrize("mode,oracle,conditions,samples", [
-    ("replay", False, 2, 6), ("sweep", False, 10, 30), ("sweep", True, 19, 57),
+    ("replay", False, 2, 6), ("sweep", False, 13, 39), ("sweep", True, 25, 75),
 ])
 def test_actual_package_accepts_each_contract_and_excludes_local_vectors(tmp_path, mode, oracle, conditions, samples):
     out = generated_reports(tmp_path / "output", mode, oracle)
@@ -188,6 +209,71 @@ def test_failed_replay_is_rejected_even_with_refreshed_artifact_hash(tmp_path):
     assert "all_three_B_C_and_zero_guidance_replays_pass" in completed.stderr
     assert not (out / "COMPLETED.txt").exists()
     assert not (out / "aggregate_reports.tar.gz").exists()
+
+
+@pytest.mark.parametrize("problem", ["empty", "duplicate", "wrong_draw", "oracle_scope"])
+def test_incomplete_or_misidentified_guided_comparisons_prevent_completion(tmp_path, problem):
+    oracle = problem == "oracle_scope"
+    out = generated_reports(tmp_path / "output", "sweep", include_oracle=oracle)
+    path = out / "diagnostics/diagnostics.json"
+    diagnostics = json.loads(path.read_text())
+    pairs = diagnostics["matched_comparisons"]
+    if problem == "empty":
+        pairs.clear()
+    elif problem == "duplicate":
+        pairs[-1] = dict(pairs[0])
+    elif problem == "wrong_draw":
+        pairs[0]["baseline_record_id"] = pairs[1]["baseline_record_id"]
+    else:
+        next(pair for pair in pairs if pair["comparison_scope"] == "train_oracle_NONPRIVATE")[
+            "comparison_scope"] = "cached_target_guidance"
+    write_json(path, diagnostics)
+    completed = execute_actual_package_block(out, "sweep", include_oracle=oracle)
+    assert completed.returncode != 0
+    assert "every_guided_draw_has_exact_zero_comparison" in completed.stderr
+    assert not (out / "COMPLETED.txt").exists()
+    assert not (out / "aggregate_reports.tar.gz").exists()
+
+
+def test_prespecified_strength_cannot_change_even_with_consistent_generation_hashes(tmp_path):
+    out = generated_reports(tmp_path / "output", "sweep")
+    for name in ("plan.json", "results.json"):
+        path = out / "generation" / name
+        report = json.loads(path.read_text())
+        next(item for item in report["conditions"] if item["id"] == "cached_all_s200")["strength"] = 1.0
+        write_json(path, report)
+    marker_path = out / "generation/COMPLETED.json"
+    marker = json.loads(marker_path.read_text())
+    for name in ("plan.json", "results.json"):
+        marker["artifact_sha256"][name] = sweep.file_hash(out / "generation" / name)
+    write_json(marker_path, marker)
+    completed = execute_actual_package_block(out, "sweep")
+    assert completed.returncode != 0
+    assert "prespecified_conditions_match" in completed.stderr
+    assert not (out / "COMPLETED.txt").exists()
+
+
+@pytest.mark.parametrize("field,value", [
+    ("generation_seed", 12027), ("condition_id", "cached_all_s100"),
+    ("active_features", ["RACE", "HISPAN"]), ("target_id", "train_oracle_NONPRIVATE"),
+])
+def test_manifest_settings_cannot_drift_with_refreshed_hashes(tmp_path, field, value):
+    out = generated_reports(tmp_path / "output", "sweep")
+    generation = out / "generation"
+    for name in ("sample_manifest.json", "results.json"):
+        path = generation / name
+        report = json.loads(path.read_text())
+        next(item for item in report["samples"] if item["arm"] == "cached_all_s200")[field] = value
+        write_json(path, report)
+    marker_path = generation / "COMPLETED.json"
+    marker = json.loads(marker_path.read_text())
+    for name in ("sample_manifest.json", "results.json"):
+        marker["artifact_sha256"][name] = sweep.file_hash(generation / name)
+    write_json(marker_path, marker)
+    completed = execute_actual_package_block(out, "sweep")
+    assert completed.returncode != 0
+    assert "prespecified" in completed.stderr or "target identity" in completed.stderr
+    assert not (out / "COMPLETED.txt").exists()
 
 
 def test_successful_package_cannot_be_overwritten(tmp_path):

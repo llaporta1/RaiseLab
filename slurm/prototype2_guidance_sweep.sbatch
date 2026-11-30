@@ -43,7 +43,6 @@ cd -- "$SLURM_SUBMIT_DIR"
 REPO_ROOT="$(pwd -P)"
 for REQUIRED_SOURCE in scripts/run_prototype2_guidance_sweep.py \
     scripts/prototype2_gpu_replay_backend.py \
-    scripts/prototype2_gpu_replay_backend.py \
     scripts/run_prototype2_diagnostics.py scripts/run_prototype2_age_permutation.py \
     scripts/prototype2_evaluation.py scripts/prototype2_relationship_checks.py \
     scripts/check_prototype2_rivanna_inputs.py; do
@@ -110,8 +109,21 @@ out = Path(sys.argv[1]).resolve(strict=True)
 mode = sys.argv[2]
 include_oracle = sys.argv[3] == "1"
 generation = out / "generation"
-expected_conditions = 2 if mode == "replay" else (19 if include_oracle else 10)
+expected_conditions = 2 if mode == "replay" else (25 if include_oracle else 13)
 expected_samples = 3 * expected_conditions
+expected_plan = [{"id": "zero", "target_kind": None, "strength": 0.0,
+                  "mask": "none", "active_features": []}]
+for kind in (["cached", "train_oracle"] if include_oracle else ["cached"]):
+    for mask, features in (
+        ("all", ["SEX", "RACE", "HISPAN", "EDUCD", "OCC", "IND"]),
+        ("race_hispan", ["RACE", "HISPAN"]), ("occ_ind", ["OCC", "IND"]),
+    ):
+        for strength, suffix in ((0.25, "025"), (0.5, "050"), (1.0, "100"), (2.0, "200")):
+            expected_plan.append({"id": f"{kind}_{mask}_s{suffix}", "target_kind": kind,
+                                  "strength": strength, "mask": mask, "active_features": features})
+if mode == "replay":
+    expected_plan = [item for item in expected_plan if item["id"] in ("zero", "cached_all_s100")]
+expected_by_id = {item["id"]: item for item in expected_plan}
 expected_input_hashes = {
     "data_npz": "677c9ace8e4226ef50253e56d173a1052fb5e009f1f246780954384dbfebd906",
     "schema": "3132f1eaca5eb94448b586a8a583ecad9108f7fa62bcd18325786a057dc60e73",
@@ -135,6 +147,7 @@ def integer_equals(value, expected):
     return type(value) is int and value == expected
 
 complete = read_json(generation / "COMPLETED.json")
+plan = read_json(generation / "plan.json")
 replay = read_json(generation / "replay.json")
 results = read_json(generation / "results.json")
 manifest_path = generation / "sample_manifest.json"
@@ -148,6 +161,10 @@ checks = {
     "condition_count_matches": integer_equals(complete.get("condition_count"), expected_conditions)
         and integer_equals(results.get("condition_count"), expected_conditions)
         and len(results.get("conditions", [])) == expected_conditions,
+    "prespecified_conditions_match": plan.get("fixed_before_sampling") is True
+        and plan.get("conditions") == expected_plan
+        and [{key: item.get(key) for key in ("id", "target_kind", "strength", "mask", "active_features")}
+             for item in results.get("conditions", [])] == expected_plan,
     "sample_count_matches": integer_equals(complete.get("sample_count"), expected_samples)
         and integer_equals(results.get("sample_count"), expected_samples)
         and isinstance(samples, list) and len(samples) == expected_samples,
@@ -178,6 +195,8 @@ checks = {
 
 draws = replay.get("draws", [])
 expected_seeds = {1: 12026, 2: 12126, 3: 12226}
+checks["generation_seed_plan_matches"] = all(
+    report.get("generation_seeds") == list(expected_seeds.values()) for report in (plan, results))
 checks["all_three_B_C_and_zero_guidance_replays_pass"] = (
     isinstance(draws, list) and len(draws) == 3
     and {draw.get("draw_id") for draw in draws} == set(expected_seeds)
@@ -210,12 +229,22 @@ for entry in samples:
         raise RuntimeError("Generated sample path is duplicated or has the wrong format")
     if entry.get("key") != "X_synthetic" or not integer_equals(entry.get("n_rows"), 512):
         raise RuntimeError("Generated manifest array contract is not 512 rows of X_synthetic")
-    if entry.get("fit_id") != "gpu22692665_B_private" or entry.get("target_id") not in allowed_targets:
+    if (entry.get("fit_id") != "gpu22692665_B_private" or entry.get("model_arm") != "B_private"
+            or entry.get("target_id") not in allowed_targets):
         raise RuntimeError("Generated sample fit or target identity differs from the planned fixed objects")
     if type(entry.get("draw_id")) is not int or entry["draw_id"] not in expected_seeds:
         raise RuntimeError("Generated sample draw ID differs from 1, 2, 3")
     if not isinstance(entry.get("arm"), str) or not entry["arm"]:
         raise RuntimeError("Generated sample condition name is missing")
+    condition = expected_by_id.get(entry["arm"])
+    if condition is None or entry.get("condition_id") != condition["id"]:
+        raise RuntimeError("Generated sample condition differs from the prespecified grid")
+    expected_target = ("cached_target01" if condition["target_kind"] == "cached" else
+                       "train_oracle_NONPRIVATE" if condition["target_kind"] == "train_oracle" else None)
+    if (any(entry.get(key) != condition[key] for key in ("target_kind", "strength", "active_features"))
+            or entry.get("target_id") != expected_target
+            or not integer_equals(entry.get("generation_seed"), expected_seeds[entry["draw_id"]])):
+        raise RuntimeError("Generated sample settings or seed differ from the prespecified condition")
     digest = entry.get("sha256")
     if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest) or digest != sha256(source):
         raise RuntimeError("Generated sample byte hash differs from its manifest")
@@ -256,6 +285,47 @@ for label, report in (("diagnostics", diagnostics), ("age", age)):
 checks["twenty_column_shuffles_per_sample"] = all(
     integer_equals(entry.get("metrics", {}).get("shuffle", {}).get("repeats"), 20)
     for entry in diagnostics.get("samples", []))
+
+def paired_reports_complete(report):
+    records = report.get("samples", [])
+    pairs = report.get("matched_comparisons", [])
+    if (not isinstance(pairs, list) or len(pairs) != 3 * (expected_conditions - 1)
+            or report.get("unmatched_comparisons") != []):
+        return False
+    lookup = {record.get("record_id"): record for record in records}
+    if len(lookup) != expected_samples or any(not isinstance(key, str) or not key for key in lookup):
+        return False
+    zero = {record["draw_id"]: record for record in records if record["arm"] == "zero"}
+    if set(zero) != {1, 2, 3}:
+        return False
+    expected_pairs = {(zero[record["draw_id"]]["record_id"], record["record_id"])
+                      for record in records if record["arm"] != "zero"}
+    seen = set()
+    for pair in pairs:
+        key = (pair.get("baseline_record_id"), pair.get("candidate_record_id"))
+        if key not in expected_pairs or key in seen:
+            return False
+        seen.add(key)
+        baseline, candidate = lookup[key[0]], lookup[key[1]]
+        scope = ("train_oracle_NONPRIVATE" if candidate["target_id"] == "train_oracle_NONPRIVATE"
+                 else "cached_target_guidance")
+        if (pair.get("baseline_arm") != "zero" or pair.get("candidate_arm") != candidate["arm"]
+                or pair.get("comparison_scope") != scope
+                or pair.get("candidate_identifiers") != {field: candidate[field]
+                    for field in ("fit_id", "target_id", "draw_id")}
+                or pair.get("candidate_target_id") != candidate["target_id"]
+                or pair.get("baseline_declared_target_id") is not None
+                or baseline["fit_id"] != candidate["fit_id"]
+                or baseline["rows"] != candidate["rows"]
+                or not integer_equals(pair.get("control_comparison_count"), expected_conditions - 1)
+                or pair.get("shared_control") is not (expected_conditions > 2)):
+            return False
+        queries = pair.get("queries", [])
+        if len(queries) != 2 or {query.get("query") for query in queries} != {"RACE x HISPAN", "OCC x IND"}:
+            return False
+    return seen == expected_pairs
+
+checks["every_guided_draw_has_exact_zero_comparison"] = paired_reports_complete(diagnostics)
 
 failed = [name for name, passed in checks.items() if not passed]
 if failed:

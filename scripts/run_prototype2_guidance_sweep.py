@@ -79,13 +79,14 @@ def vector_hash(vectors):
 
 
 def build_conditions(include_train_oracle=False):
-    """Ten unique cached-target conditions; nineteen with the optional oracle."""
+    """Thirteen cached-target conditions; twenty-five with the optional oracle."""
     conditions = [{"id": "zero", "target_kind": None, "strength": 0.0,
                    "mask": "none", "active_features": []}]
     kinds = ["cached", "train_oracle"] if include_train_oracle else ["cached"]
     for kind in kinds:
         for mask, active in MASKS.items():
-            for strength, suffix in ((0.25, "025"), (0.5, "050"), (1.0, "100")):
+            for strength, suffix in ((0.25, "025"), (0.5, "050"), (1.0, "100"),
+                                     (2.0, "200")):
                 conditions.append({"id": f"{kind}_{mask}_s{suffix}",
                                    "target_kind": kind, "strength": strength,
                                    "mask": mask, "active_features": list(active)})
@@ -116,7 +117,7 @@ def make_condition_offsets(condition, targets, reference, make_offsets_fn):
     _require(isinstance(active, (list, tuple)) and len(set(active)) == len(active)
              and set(active) <= set(FEATURES[1:]), "Invalid active-feature mask")
     _require(type(strength) in (float, int) and math.isfinite(strength)
-             and 0 <= strength <= 1, "Strength must be finite and in [0, 1]")
+             and 0 <= strength <= 2, "Strength must be finite and in [0, 2]")
     raw = make_offsets_fn(targets, reference, strength=strength,
                           max_log_ratio=2.0, prob_floor=1e-8)
     _require(len(raw) == 6, "Historical offset constructor did not return six vectors")

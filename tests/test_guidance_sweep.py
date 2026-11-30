@@ -152,27 +152,27 @@ def assert_failed_before_grid(case):
         assert all(np.array_equal(a, b) for a, b in zip(call["offsets"], historical_active))
 
 
-def test_constants_and_prespecified_grid_have_one_zero_and_nine_unique_cached_conditions():
+def test_constants_and_prespecified_grid_have_one_zero_and_twelve_unique_cached_conditions():
     assert list(sweep.FEATURES) == FEATURES
     assert np.array_equal(sweep.CATEGORIES, CATEGORIES)
     assert tuple(sweep.GENERATION_SEEDS) == SEEDS
     conditions = sweep.build_conditions()
-    assert len(conditions) == 10
-    assert len({c["id"] for c in conditions}) == 10
+    assert len(conditions) == 13
+    assert len({c["id"] for c in conditions}) == 13
     zero, = [c for c in conditions if c["strength"] == 0]
     assert {key: zero[key] for key in ("id", "target_kind", "strength", "active_features")} == {
         "id": "zero", "target_kind": None, "strength": 0, "active_features": []}
     masks = {"all": FEATURES[1:], "race_hispan": ["RACE", "HISPAN"], "occ_ind": ["OCC", "IND"]}
     indexed = {c["id"]: c for c in conditions}
     for mask, names in masks.items():
-        for code, strength in (("025", 0.25), ("050", 0.5), ("100", 1.0)):
+        for code, strength in (("025", 0.25), ("050", 0.5), ("100", 1.0), ("200", 2.0)):
             c = indexed[f"cached_{mask}_s{code}"]
             assert c["target_kind"] == "cached" and c["strength"] == strength
             assert c["active_features"] == names
     extended = sweep.build_conditions(include_train_oracle=True)
-    assert len(extended) == len({c["id"] for c in extended}) == 19
+    assert len(extended) == len({c["id"] for c in extended}) == 25
     assert sum(c["strength"] == 0 for c in extended) == 1
-    assert sum(c["target_kind"] == "train_oracle" for c in extended) == 9
+    assert sum(c["target_kind"] == "train_oracle" for c in extended) == 12
 
 
 def test_masks_keep_all_six_vectors_in_order_and_do_not_mutate_inputs(case):
@@ -201,15 +201,62 @@ def test_masks_keep_all_six_vectors_in_order_and_do_not_mutate_inputs(case):
         np.testing.assert_array_equal(before, after)
 
 
-def test_strength_multiplies_after_log_ratio_cap(case):
+@pytest.mark.parametrize("strength", [0.25, 0.5, 1.0, 2.0])
+def test_strength_multiplies_after_log_ratio_cap(case, strength):
     _, _, targets, reference, _ = case
-    condition = {"id": "public-cap-probe", "target_kind": "cached", "strength": 0.25,
+    # Known ratios above both cap boundaries distinguish clipping before
+    # multiplication from clipping the final offset, including strength 2.
+    targets[0] = np.array([0.98, 0.01, 0.01], dtype=np.float64)
+    reference[0] = np.array([0.01, 0.98, 0.01], dtype=np.float64)
+    condition = {"id": "public-cap-probe", "target_kind": "cached", "strength": strength,
                  "active_features": FEATURES[1:]}
     values = sweep.make_condition_offsets(condition, targets, reference, historical_offsets)
-    # The synthetic reference omits some public codes; at least one log-ratio
-    # exceeds 2 and therefore has exactly 0.5 magnitude at strength 0.25.
-    assert any(np.any(np.abs(v) == 0.5) for v in values)
-    assert max(float(np.max(np.abs(v))) for v in values) <= 0.5
+    np.testing.assert_array_equal(values[0], [2 * strength, -2 * strength, 0])
+    assert max(float(np.max(np.abs(v))) for v in values) <= 2 * strength
+
+
+def test_strength_two_doubles_saturated_and_unsaturated_offsets_without_reclipping(case):
+    _, _, targets, reference, _ = case
+    targets[0] = np.array([0.98, 0.01, 0.01], dtype=np.float64)
+    reference[0] = np.array([0.01, 0.98, 0.01], dtype=np.float64)
+    reference[1] = np.full(9, 1 / 9, dtype=np.float64)
+    targets[1] = reference[1].copy()
+    targets[1][:2] *= [1.5, 0.5]
+    one = {"strength": 1.0, "active_features": FEATURES[1:]}
+    two = {"strength": 2.0, "active_features": FEATURES[1:]}
+    original = sweep.make_condition_offsets(one, targets, reference, historical_offsets)
+    doubled = sweep.make_condition_offsets(two, targets, reference, historical_offsets)
+    np.testing.assert_array_equal(doubled[0], [4.0, -4.0, 0.0])
+    np.testing.assert_allclose(doubled[1][:2], [2 * np.log(1.5), 2 * np.log(0.5)],
+                               rtol=0, atol=1e-15)
+    for before, after in zip(original, doubled):
+        np.testing.assert_array_equal(after, 2 * before)
+
+
+@pytest.mark.parametrize("strength", [-0.01, 2.0001, float("inf"), float("-inf"),
+                                      float("nan"), True, False, "2", None])
+def test_invalid_strength_is_rejected_before_offset_construction(case, strength):
+    _, _, targets, reference, _ = case
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Invalid guidance strength reached the historical offset constructor")
+
+    with pytest.raises(ValueError, match=r"Strength must be finite and in \[0, 2\]"):
+        sweep.make_condition_offsets({"strength": strength, "active_features": FEATURES[1:]},
+                                     targets, reference, forbidden)
+
+
+def test_strength_one_keeps_historical_offset_bytes_for_all_masks(case):
+    _, _, targets, reference, _ = case
+    historical = historical_offsets(targets, reference, strength=1.0)
+    conditions = [c for c in sweep.build_conditions() if c["strength"] == 1.0]
+    assert len(conditions) == 3
+    for condition in conditions:
+        actual = sweep.make_condition_offsets(condition, targets, reference, historical_offsets)
+        for feature, expected, value in zip(FEATURES[1:], historical, actual):
+            expected = expected if feature in condition["active_features"] else np.zeros_like(expected)
+            assert value.dtype == expected.dtype and value.shape == expected.shape
+            assert value.tobytes() == expected.tobytes()
 
 
 @pytest.mark.parametrize("arm,draw", [("B_private", 1), ("C", 1), ("C", 3)])
@@ -272,8 +319,8 @@ def test_public_sweep_gates_all_draws_uses_one_reference_and_retains_all_conditi
         assert any(c["seed"] == seed and c["count"] == 512 and c["zero"] for c in before_save)
         assert any(c["seed"] == seed and c["count"] == 512 and c["active"] for c in before_save)
     assert all(c["seed"] in SEEDS and c["count"] == 512 for c in backend.calls if c["count"] != 4096)
-    assert len(result["conditions"]) == 10
-    assert len(result["samples"]) == len(backend.saved) == 30
+    assert len(result["conditions"]) == 13
+    assert len(result["samples"]) == len(backend.saved) == 39
     assert result["model_unchanged"] is True
     assert result["new_training_fits"] == result["new_marginal_releases"] == 0
     assert len(result["reference_sha256"]) == 64
@@ -326,12 +373,12 @@ def test_model_mutation_cannot_produce_a_successful_result(case):
     assert not list(out.glob("COMPLETED*"))
 
 
-def test_optional_public_oracle_adds_nine_conditions_without_new_target_release(case):
+def test_optional_public_oracle_adds_twelve_conditions_without_new_target_release(case):
     backend, historical, targets, _, out = case
     oracle = [np.full(int(k), 1 / k, dtype=np.float64) for k in CATEGORIES]
     result = sweep.run_sampling(backend, historical, targets, out, oracle_targets=oracle)
-    assert len(result["conditions"]) == 19
-    assert len(result["samples"]) == len(backend.saved) == 57
+    assert len(result["conditions"]) == 25
+    assert len(result["samples"]) == len(backend.saved) == 75
     assert result["new_training_fits"] == result["new_marginal_releases"] == 0
     assert len([c for c in backend.calls if c["count"] == 4096]) == 1
 

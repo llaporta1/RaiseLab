@@ -8,10 +8,12 @@ and metrics, never copies of input rows. Real-data diagnostics are NONPRIVATE.
 A samples manifest is a JSON list, or an object containing a samples list,
 of explicit records with arm, fit_id, target_id, draw_id, path, and key.
 Paths are relative to the manifest. Use null or omit key for .npy, and use
-an explicit array key for .npz. C is paired with a
-unique B/E control having identical fit_id and draw_id. B/E target_id should
-be null because those controls have no measured target. C target variants
-can share that control, with the reuse recorded explicitly in the report.
+an explicit array key for .npz. Legacy C is paired with a unique B/E control
+having identical fit_id and draw_id. Supported frozen guidance conditions are
+paired with their unique zero-guidance control instead. Each condition keeps
+its own arm and target identifier; TRAIN-oracle comparisons remain explicitly
+nonprivate. Shared controls create dependent comparisons and their reuse is
+recorded explicitly in the report.
 """
 
 from __future__ import annotations
@@ -42,6 +44,16 @@ AGE_QUERIES = [("AGE",)] + [("AGE", x) for x in FEATURES[1:]] + [
     ("AGE", "OCC", "IND")]
 MAX_PAIR_CELLS = 1_000_000
 ID_COLUMNS = ["record_id", "arm", "fit_id", "target_id", "draw_id"]
+FROZEN_COMPARISON_SCOPES = {
+    f"{kind}_{mask}_s{strength}": scope
+    for kind, scope in (("cached", "cached_target_guidance"),
+                        ("train_oracle", "train_oracle_NONPRIVATE"))
+    for mask in ("all", "race_hispan", "occ_ind")
+    for strength in ("025", "050", "100", "200")
+}
+LEGACY_CELL_COLUMNS = ["C_record_id", "C_count", "C_minus_baseline_probability",
+                       "C_absolute_joint_error", "C_minus_baseline_absolute_joint_error",
+                       "C_minus_baseline_absolute_interaction_error"]
 
 
 class NonfiniteDataError(ValueError):
@@ -272,7 +284,7 @@ def pair_cell_rows(tables, schema):
                "absolute_interaction_error": float(abs(tables["residual_difference"][x, y]))}
 
 
-def compare_pair_tables(baseline, candidate):
+def compare_pair_tables(baseline, candidate, *, legacy_c_aliases=True):
     if not np.array_equal(baseline["reference_counts"], candidate["reference_counts"]):
         raise ValueError("Matched cell comparisons require the same reference")
     selected = cell_selection(candidate, baseline)
@@ -282,25 +294,32 @@ def compare_pair_tables(baseline, candidate):
                        np.abs(baseline["residual_difference"]))
     summary = {
         "query": candidate["query"],
-        "C_minus_baseline_joint_l1": float(joint_change.sum()),
-        "C_minus_baseline_interaction_l1": float(residual_change.sum()),
+        "candidate_minus_baseline_joint_l1": float(joint_change.sum()),
+        "candidate_minus_baseline_interaction_l1": float(residual_change.sum()),
         "emitted_cell_joint_error_change_sum": float(joint_change[selected].sum()),
         "omitted_cell_joint_error_change_sum": float(joint_change[~selected].sum()),
         "omitted_cell_interaction_error_change_sum": float(residual_change[~selected].sum()),
         "csv_cells_emitted": int(selected.sum()),
-        "sign_convention": "Positive error change means C is worse.",
+        "sign_convention": "Positive error change means the candidate is worse.",
     }
     rows = []
     for x, y in zip(*np.nonzero(selected)):
         rows.append({"query": candidate["query"], "x_index": int(x), "y_index": int(y),
                      "reference_count": int(candidate["reference_counts"][x, y]),
                      "baseline_count": int(baseline["sample_counts"][x, y]),
-                     "C_count": int(candidate["sample_counts"][x, y]),
-                     "C_minus_baseline_probability": float(candidate["sample_probability"][x, y] - baseline["sample_probability"][x, y]),
+                     "candidate_count": int(candidate["sample_counts"][x, y]),
+                     "candidate_minus_baseline_probability": float(candidate["sample_probability"][x, y] - baseline["sample_probability"][x, y]),
                      "baseline_absolute_joint_error": float(abs(baseline["joint_difference"][x, y])),
-                     "C_absolute_joint_error": float(abs(candidate["joint_difference"][x, y])),
-                     "C_minus_baseline_absolute_joint_error": float(joint_change[x, y]),
-                     "C_minus_baseline_absolute_interaction_error": float(residual_change[x, y])})
+                     "candidate_absolute_joint_error": float(abs(candidate["joint_difference"][x, y])),
+                     "candidate_minus_baseline_absolute_joint_error": float(joint_change[x, y]),
+                     "candidate_minus_baseline_absolute_interaction_error": float(residual_change[x, y])})
+    if legacy_c_aliases:
+        # Retain the old C field names only for callers evaluating legacy C.
+        # Frozen cached and TRAIN-oracle conditions use neutral candidate fields.
+        for entry in [summary, *rows]:
+            entry.update({"C_" + key[len("candidate_"):]: value
+                          for key, value in list(entry.items())
+                          if key.startswith("candidate_")})
     return summary, rows
 
 
@@ -322,6 +341,29 @@ def sha256(path):
 
 def canonical_arm(arm):
     return {"B_private": "B", "B": "B", "E_matched": "E", "E": "E", "C": "C"}.get(arm, arm)
+
+
+def comparison_contract(arm):
+    """Return scope and controls without collapsing distinct sweep conditions."""
+    if canonical_arm(arm) == "C":
+        return "legacy_guidance", ("B", "E")
+    if arm in FROZEN_COMPARISON_SCOPES:
+        return FROZEN_COMPARISON_SCOPES[arm], ("zero",)
+    if arm.startswith(("cached_", "train_oracle_")):
+        raise ValueError(f"Unsupported frozen guidance condition: {arm}")
+    return None, ()
+
+
+def candidate_identifiers(record, scope):
+    identifiers = {x: record[x] for x in ("fit_id", "target_id", "draw_id")}
+    result = {"candidate_record_id": record["record_id"],
+              "candidate_arm": record["arm"], "comparison_scope": scope,
+              "candidate_target_id": record["target_id"],
+              "candidate_identifiers": identifiers}
+    if scope == "legacy_guidance":
+        result.update(C_record_id=record["record_id"], C_target_id=record["target_id"],
+                      C_identifiers=identifiers)
+    return result
 
 
 def identifier_token(value):
@@ -352,6 +394,7 @@ def load_manifest(path, categories):
             raise ValueError(f"Manifest entry {index} requires {sorted(required)}")
         if not isinstance(entry["arm"], str) or not entry["arm"].strip():
             raise ValueError(f"Manifest entry {index} needs a nonempty arm string")
+        comparison_contract(entry["arm"])
         for field in ("fit_id", "target_id", "draw_id"):
             value = entry[field]
             if isinstance(value, bool) or (value is not None and not isinstance(value, (str, int))):
@@ -398,21 +441,24 @@ def match_records(records):
         lookup.setdefault(key, []).append(record)
     matched, unmatched = [], []
     for candidate in records:
-        if canonical_arm(candidate["arm"]) != "C":
+        scope, baseline_arms = comparison_contract(candidate["arm"])
+        if not baseline_arms:
             continue
-        for arm in ("B", "E"):
+        for arm in baseline_arms:
             choices = lookup.get((arm, identifier_token(candidate["fit_id"]),
                                   identifier_token(candidate["draw_id"])), [])
             baseline = choices[0] if len(choices) == 1 else None
-            if baseline is None or baseline["rows"] != candidate["rows"]:
-                reason = ("no exact fit/draw control" if not choices else
-                          "ambiguous controls for fit/draw" if len(choices) > 1 else
-                          "row counts differ")
-                unmatched.append({"C_record_id": candidate["record_id"],
-                                  "baseline_arm": arm,
-                                  "reason": reason,
-                                  "candidate_control_record_ids": [r["record_id"] for r in choices],
-                                  "C_identifiers": {x: candidate[x] for x in ("fit_id", "target_id", "draw_id")}})
+            reason = ("no exact fit/draw control" if not choices else
+                      "ambiguous controls for fit/draw" if len(choices) > 1 else
+                      "row counts differ" if baseline["rows"] != candidate["rows"] else
+                      "zero control must have null target_id"
+                      if arm == "zero" and baseline["target_id"] is not None else
+                      "guided condition requires explicit target_id"
+                      if arm == "zero" and candidate["target_id"] is None else None)
+            if reason is not None:
+                unmatched.append({**candidate_identifiers(candidate, scope),
+                                  "baseline_arm": arm, "reason": reason,
+                                  "candidate_control_record_ids": [r["record_id"] for r in choices]})
             else:
                 matched.append((baseline, candidate))
     return matched, unmatched
@@ -491,6 +537,8 @@ def run_into(args):
             "The clamp modifies AGE only. Ages18–65 and declared bounds0–100 are separate support questions.",
             "All cell totals use full public domains. Large-table CSVs omit jointly unoccupied cells and report omitted decomposition contributions.",
             "Marginal and interaction errors are distinct; cell decompositions describe distributions and do not establish causality.",
+            "Frozen conditions keep distinct arm and target identifiers and compare only to zero guidance. TRAIN-oracle comparisons are explicitly nonprivate and are not pooled with cached-target comparisons.",
+            "Neutral candidate fields apply to all comparisons; legacy C_* aliases are populated only for legacy C arms.",
         ],
     }
     code_cache = {}
@@ -498,7 +546,13 @@ def run_into(args):
         metrics_writer = new_csv(stack, args.out / "metrics_per_draw.csv", ID_COLUMNS + ["rows", "reference_rows", "metric", "value", "shuffled_mean", "shuffle_minus_original"])
         age_writer = new_csv(stack, args.out / "age_bin_contributions.csv", ID_COLUMNS + ["query", "age_bin", "age_bin_label", "reference_mass", "raw_mass", "bounded_mass", "raw_l1_contribution", "bounded_l1_contribution", "bounded_minus_raw_contribution"])
         cells_writer = new_csv(stack, args.out / "pair_cell_errors.csv", ID_COLUMNS + ["query", "x_index", "y_index", "x_public_code", "y_public_code", "reference_count", "sample_count", "reference_probability", "sample_probability", "signed_joint_difference", "absolute_joint_error", "product_marginal_difference", "interaction_residual_difference", "absolute_interaction_error"])
-        comparison_writer = new_csv(stack, args.out / "matched_cell_changes.csv", ["baseline_record_id", "C_record_id", "baseline_arm", "fit_id", "target_id", "draw_id", "query", "x_index", "y_index", "reference_count", "baseline_count", "C_count", "C_minus_baseline_probability", "baseline_absolute_joint_error", "C_absolute_joint_error", "C_minus_baseline_absolute_joint_error", "C_minus_baseline_absolute_interaction_error"])
+        comparison_writer = new_csv(stack, args.out / "matched_cell_changes.csv", [
+            "baseline_record_id", "candidate_record_id", "baseline_arm", "candidate_arm",
+            "comparison_scope", "fit_id", "target_id", "draw_id", "query", "x_index", "y_index",
+            "reference_count", "baseline_count", "candidate_count", "candidate_minus_baseline_probability",
+            "baseline_absolute_joint_error", "candidate_absolute_joint_error",
+            "candidate_minus_baseline_absolute_joint_error",
+            "candidate_minus_baseline_absolute_interaction_error", *LEGACY_CELL_COLUMNS])
         real_writer = new_csv(stack, args.out / "real_real_controls.csv", ["repeat_id", "rows_per_side", "metric", "original", "shuffled_mean", "shuffle_minus_original"])
         for index, record in enumerate(records):
             values = record["values"]
@@ -534,27 +588,34 @@ def run_into(args):
             control_use_counts[key] = control_use_counts.get(key, 0) + 1
         for baseline, candidate in matched:
             comparisons = []
+            scope, _ = comparison_contract(candidate["arm"])
+            legacy_c = scope == "legacy_guidance"
             # Keep only small row-code matrices between draws. Rebuilding two
             # bounded tables avoids retaining ~10 dense arrays per draw.
             for query in PAIR_QUERIES:
                 bt = pair_tables(code_cache[baseline["record_id"]], holdout_codes, query, domains)
                 ct = pair_tables(code_cache[candidate["record_id"]], holdout_codes, query, domains)
-                summary, rows = compare_pair_tables(bt, ct)
+                summary, rows = compare_pair_tables(bt, ct, legacy_c_aliases=legacy_c)
                 comparisons.append(summary)
                 for row in rows:
-                    comparison_writer.writerow({"baseline_record_id": baseline["record_id"],
-                                                "C_record_id": candidate["record_id"],
-                                                "baseline_arm": baseline["arm"],
-                                                **{x: identifier_token(candidate[x]) for x in ("fit_id", "target_id", "draw_id")}, **row})
-            report["matched_comparisons"].append({"baseline_record_id": baseline["record_id"],
-                                                  "C_record_id": candidate["record_id"],
-                                                  "C_target_id": candidate["target_id"],
-                                                  "baseline_declared_target_id": baseline["target_id"],
-                                                  "pairing": "unique B/E control with exact manifest fit_id and draw_id",
-                                                  "control_comparison_count": control_use_counts[baseline["record_id"]],
-                                                  "shared_control": control_use_counts[baseline["record_id"]] > 1,
-                                                  "independence_note": "Target variants sharing a control are dependent comparisons, not additional training fits.",
-                                                  "queries": comparisons})
+                    comparison_writer.writerow({
+                        "baseline_record_id": baseline["record_id"],
+                        "candidate_record_id": candidate["record_id"],
+                        "baseline_arm": baseline["arm"], "candidate_arm": candidate["arm"],
+                        "comparison_scope": scope,
+                        **({"C_record_id": candidate["record_id"]} if legacy_c else {}),
+                        **{x: identifier_token(candidate[x]) for x in ("fit_id", "target_id", "draw_id")},
+                        **row})
+            report["matched_comparisons"].append({
+                "baseline_record_id": baseline["record_id"], "baseline_arm": baseline["arm"],
+                **candidate_identifiers(candidate, scope),
+                "baseline_declared_target_id": baseline["target_id"],
+                "pairing": ("unique B/E control with exact manifest fit_id, draw_id and row count"
+                            if legacy_c else "unique zero control with exact manifest fit_id, draw_id and row count"),
+                "control_comparison_count": control_use_counts[baseline["record_id"]],
+                "shared_control": control_use_counts[baseline["record_id"]] > 1,
+                "independence_note": "Conditions or target variants sharing a control are dependent comparisons, not additional training fits.",
+                "queries": comparisons})
         rng = np.random.default_rng(args.seed)
         for repeat in range(args.real_real_repeats):
             left, right = draw_disjoint_indices(len(train), args.sample_rows, rng)
@@ -585,7 +646,9 @@ def run_into(args):
         "metrics_per_draw.csv retains explicit manifest fit/target/draw identifiers. No generation-as-training inference is performed.\n"
         "age_bin_contributions.csv includes every legacy AGE bin for each fixed AGE query.\n"
         "pair_cell_errors.csv is complete for small domains and uses occupied unions for large domains; JSON totals include all cells.\n"
-        "matched_cell_changes.csv pairs C with a unique B/E control for identical explicit fit/draw IDs and row counts. C target IDs remain explicit; shared controls create dependent comparisons. Positive error change means C is worse.\n"
+        "matched_cell_changes.csv pairs each supported frozen guidance condition with its unique zero control, or legacy C with unique B/E controls, for identical explicit fit/draw IDs and row counts.\n"
+        "candidate_arm, target_id and comparison_scope retain every condition separately. train_oracle_NONPRIVATE comparisons are nonprivate diagnostics and are not pooled with cached_target_guidance.\n"
+        "Positive candidate-minus-baseline error means the candidate is worse. Legacy C_* aliases are populated only for legacy C arms; neutral candidate fields cover every condition. Shared controls create dependent comparisons.\n"
         "real_real_controls.csv uses disjoint samples within each repetition from X_train. Repetitions can overlap and are not independent experiments or an attainable floor.\n"
         "No raw records were copied, but aggregate counts and exact real-reference metrics are not a private release.\n", encoding="utf-8")
     return report

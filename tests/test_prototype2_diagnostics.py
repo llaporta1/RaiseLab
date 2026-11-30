@@ -120,6 +120,118 @@ class DiagnosticTests(unittest.TestCase):
         matches, _ = diag.match_records([baseline, c1])
         self.assertEqual(matches, [])
 
+    def test_legacy_C_keeps_both_B_and_E_aliases(self):
+        for b_arm, e_arm in (("B_private", "E_matched"), ("B", "E")):
+            with self.subTest(b_arm=b_arm, e_arm=e_arm):
+                records = [dict(arm=arm, target_id=target, record_id=arm,
+                                fit_id="fit1", draw_id=1, rows=4)
+                           for arm, target in ((b_arm, None), (e_arm, None), ("C", "t1"))]
+                matches, failures = diag.match_records(records)
+                self.assertEqual([(b["arm"], c["arm"]) for b, c in matches],
+                                 [(b_arm, "C"), (e_arm, "C")])
+                self.assertEqual(failures, [])
+
+    def test_three_frozen_conditions_keep_distinct_manifest_identity(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            np.save(directory / "sample.npy", encoded([18, 35, 45, 65]))
+            arms = ["zero", "cached_all_s025", "cached_all_s200"]
+            manifest = directory / "manifest.json"
+            manifest.write_text(json.dumps([
+                dict(arm=arm, target_id=None if arm == "zero" else "cached_target01",
+                     fit_id="one_frozen_fit", draw_id=1, path="sample.npy", key=None)
+                for arm in arms]))
+            records = diag.load_manifest(manifest, self.categories)
+            self.assertEqual([r["arm"] for r in records], arms)
+            matches, failures = diag.match_records(records)
+            self.assertEqual([(b["arm"], c["arm"]) for b, c in matches],
+                             [("zero", arms[1]), ("zero", arms[2])])
+            self.assertEqual(failures, [])
+
+    def test_all_frozen_settings_match_their_three_zero_draws(self):
+        cached_arms = [
+            "cached_all_s025", "cached_all_s050", "cached_all_s100", "cached_all_s200",
+            "cached_race_hispan_s025", "cached_race_hispan_s050",
+            "cached_race_hispan_s100", "cached_race_hispan_s200",
+            "cached_occ_ind_s025", "cached_occ_ind_s050", "cached_occ_ind_s100", "cached_occ_ind_s200"]
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            np.save(directory / "sample.npy", encoded([18, 35, 45, 65]))
+            for with_oracle in (False, True):
+                with self.subTest(with_oracle=with_oracle):
+                    arms = cached_arms + ([a.replace("cached_", "train_oracle_", 1)
+                                           for a in cached_arms] if with_oracle else [])
+                    payload = []
+                    for draw in (1, 2, 3):
+                        for arm in ["zero", *arms]:
+                            target = (None if arm == "zero" else "train_oracle_NONPRIVATE"
+                                      if arm.startswith("train_oracle_") else "cached_target01")
+                            payload.append(dict(arm=arm, fit_id="one_frozen_fit", target_id=target,
+                                                draw_id=draw, path="sample.npy", key=None))
+                    manifest = directory / "manifest.json"
+                    manifest.write_text(json.dumps(payload))
+                    records = diag.load_manifest(manifest, self.categories)
+                    self.assertEqual(len(records), 75 if with_oracle else 39)
+                    matches, failures = diag.match_records(records)
+                    self.assertEqual(len(matches), 72 if with_oracle else 36)
+                    self.assertEqual(failures, [])
+                    self.assertEqual({c["arm"] for _, c in matches}, set(arms))
+                    for baseline, candidate in matches:
+                        self.assertEqual(baseline["arm"], "zero")
+                        self.assertEqual(baseline["draw_id"], candidate["draw_id"])
+                        self.assertEqual(baseline["fit_id"], candidate["fit_id"])
+                        self.assertEqual(baseline["rows"], candidate["rows"])
+                        self.assertIsNone(baseline["target_id"])
+
+    def test_frozen_control_must_be_unique_and_compatible(self):
+        def record(arm="zero", target=None, identifier="b", **changes):
+            return dict(dict(arm=arm, target_id=target, record_id=identifier,
+                             fit_id="fit1", draw_id=1, rows=4), **changes)
+        candidate = record("cached_occ_ind_s200", "cached_target01", "c")
+        cases = [
+            ([record(arm="B_private")], candidate, "no exact fit/draw control"),
+            ([], candidate, "no exact fit/draw control"),
+            ([record(fit_id="different_fit")], candidate, "no exact fit/draw control"),
+            ([record(draw_id="1")], candidate, "no exact fit/draw control"),
+            ([record(rows=8)], candidate, "row counts differ"),
+            ([record(), record(identifier="b2")], candidate, "ambiguous controls for fit/draw"),
+            ([record(target="unexpected_target")], candidate, "zero control must have null target_id"),
+            ([record()], dict(candidate, target_id=None), "guided condition requires explicit target_id"),
+        ]
+        for controls, guided, reason in cases:
+            with self.subTest(reason=reason, controls=controls):
+                matches, failures = diag.match_records([*controls, guided])
+                self.assertEqual(matches, [])
+                self.assertEqual(len(failures), 1)
+                self.assertEqual(failures[0]["reason"], reason)
+                self.assertEqual(failures[0]["baseline_arm"], "zero")
+                self.assertEqual(failures[0]["candidate_arm"], guided["arm"])
+                self.assertEqual(failures[0]["candidate_identifiers"]["target_id"], guided["target_id"])
+                self.assertNotIn("C_record_id", failures[0])
+
+    def test_duplicate_conditions_are_not_accepted_as_extra_draws(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            np.save(directory / "sample.npy", encoded([18, 35, 45, 65]))
+            for arms, target in ((["zero", "zero"], None),
+                                 (["cached_all_s200", "cached_all_s200"], "cached_target01"),
+                                 (["B", "B_private"], None)):
+                with self.subTest(arms=arms):
+                    manifest = directory / "manifest.json"
+                    manifest.write_text(json.dumps([
+                        dict(arm=arm, fit_id="fit1", target_id=target, draw_id=1,
+                             path="sample.npy", key=None) for arm in arms]))
+                    with self.assertRaisesRegex(ValueError, "Duplicate canonical"):
+                        diag.load_manifest(manifest, self.categories)
+
+    def test_unknown_frozen_masks_and_strengths_are_not_guessed(self):
+        for arm in ("cached_all_s999", "cached_unknown_s100", "cached_all_s100_extra",
+                    "train_oracle_unknown_s025", "train_oracle_all_s000"):
+            with self.subTest(arm=arm), self.assertRaisesRegex(ValueError, "Unsupported frozen"):
+                diag.comparison_contract(arm)
+        self.assertEqual(diag.comparison_contract("A"), (None, ()))
+        self.assertEqual(diag.canonical_arm("cached_all_s100"), "cached_all_s100")
+
     def fixture(self, directory):
         train = encoded([18, 25, 35, 45, 55, 65, 35, 45], dtype=np.float32)
         holdout = encoded([18, 35, 45, 65], dtype=np.float32)
@@ -154,6 +266,14 @@ class DiagnosticTests(unittest.TestCase):
             self.assertEqual(len(parsed["real_real"]["results"]), 2)
             self.assertEqual(len(parsed["matched_comparisons"]), 2)
             self.assertTrue(all(x["shared_control"] for x in parsed["matched_comparisons"]))
+            for comparison in parsed["matched_comparisons"]:
+                self.assertEqual(comparison["comparison_scope"], "legacy_guidance")
+                self.assertEqual(comparison["candidate_arm"], "C")
+                self.assertEqual(comparison["candidate_record_id"], comparison["C_record_id"])
+                self.assertEqual(comparison["candidate_target_id"], comparison["C_target_id"])
+                for query in comparison["queries"]:
+                    self.assertEqual(query["candidate_minus_baseline_joint_l1"],
+                                     query["C_minus_baseline_joint_l1"])
             self.assertEqual(parsed["explicit_source_reuse"], [["sample_0001", "sample_0002"]])
             self.assertEqual(report["real_real"]["rows_per_side"], 4)
             with (args.out / "real_real_controls.csv").open() as handle:
@@ -164,6 +284,60 @@ class DiagnosticTests(unittest.TestCase):
             self.assertFalse(list(args.out.glob("*.npz")))
             with self.assertRaises(FileExistsError):
                 diag.run(args)
+
+    def test_frozen_report_keeps_cached_and_oracle_comparisons_explicit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            data, schema = self.fixture(directory)
+            np.save(directory / "baseline.npy", encoded([18, 35, 45, 65]))
+            np.save(directory / "candidate.npy", encoded([-20, 35, 45, 120]))
+            settings = [("zero", None), ("cached_all_s025", "cached_target01"),
+                        ("cached_all_s200", "cached_target01"),
+                        ("train_oracle_occ_ind_s200", "train_oracle_NONPRIVATE")]
+            manifest = directory / "manifest.json"
+            manifest.write_text(json.dumps([
+                dict(arm=arm, fit_id="frozen_fit", target_id=target, draw_id=1,
+                     path="baseline.npy" if arm == "zero" else "candidate.npy", key=None)
+                for arm, target in settings]))
+            args = argparse.Namespace(data_npz=data, schema=schema, samples_manifest=manifest,
+                                      out=directory / "report", seed=4, real_real_repeats=0,
+                                      sample_rows=4, shuffle_repeats=0)
+            parsed = diag.run(args)
+            self.assertEqual(parsed["unmatched_comparisons"], [])
+            self.assertEqual(len(parsed["matched_comparisons"]), 3)
+            by_arm = {x["candidate_arm"]: x for x in parsed["matched_comparisons"]}
+            self.assertEqual(set(by_arm), {arm for arm, _ in settings[1:]})
+            for arm, target in settings[1:]:
+                comparison = by_arm[arm]
+                scope = "train_oracle_NONPRIVATE" if arm.startswith("train_oracle_") else "cached_target_guidance"
+                self.assertEqual(comparison["comparison_scope"], scope)
+                self.assertEqual(comparison["baseline_arm"], "zero")
+                self.assertEqual(comparison["candidate_identifiers"],
+                                 dict(fit_id="frozen_fit", target_id=target, draw_id=1))
+                self.assertEqual(comparison["candidate_target_id"], target)
+                self.assertIsNone(comparison["baseline_declared_target_id"])
+                self.assertTrue(comparison["shared_control"])
+                self.assertEqual(comparison["control_comparison_count"], 3)
+                self.assertEqual({q["query"] for q in comparison["queries"]},
+                                 {"RACE x HISPAN", "OCC x IND"})
+                self.assertFalse(any(k.startswith("C_") for k in comparison))
+                self.assertTrue(all(not any(k.startswith("C_") for k in q)
+                                    for q in comparison["queries"]))
+            with (args.out / "matched_cell_changes.csv").open() as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertTrue(rows)
+            self.assertEqual({r["candidate_arm"] for r in rows}, set(by_arm))
+            self.assertTrue(all(r["C_record_id"] == "" and r["C_count"] == "" for r in rows))
+            for arm, comparison in by_arm.items():
+                condition_rows = [r for r in rows if r["candidate_arm"] == arm]
+                self.assertTrue(all(r["comparison_scope"] == comparison["comparison_scope"]
+                                    for r in condition_rows))
+                self.assertTrue(all(json.loads(r["target_id"]) == comparison["candidate_target_id"]
+                                    for r in condition_rows))
+                for query in comparison["queries"]:
+                    emitted = sum(float(r["candidate_minus_baseline_absolute_joint_error"])
+                                  for r in condition_rows if r["query"] == query["query"])
+                    self.assertAlmostEqual(emitted, query["candidate_minus_baseline_joint_l1"])
 
     def test_nonfinite_failure_reports_counts_without_filtering(self):
         with tempfile.TemporaryDirectory() as temporary:
